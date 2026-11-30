@@ -1,23 +1,19 @@
 const mongoose = require("mongoose");
 
-// Establish a reusable MongoDB connection when it is not already open.
-async function connectDB(){
-    // readyState 1 means Mongoose is already connected. Reusing that connection avoids creating another connection for every request.
-    if (mongoose.connection.readyState ===1){
-        return;
-    }
+// Establish the MongoDB connection during server startup.
+async function connectDB() {
+  // Ensure the database connection string is available.
+  if (!process.env.MONGODB_URI) {
+    throw new Error("MONGODB_URI is not defined.");
+  }
 
-    try {
-        // Read the database URI from the environment and ask Mongoose to connect.
-        const response = await mongoose.connect(process.env.MONGODB_URI);
+  // Establish the connection and wait until it is successful.
+  const response = await mongoose.connect(process.env.MONGODB_URI);
 
-        // The active connection's name identifies the MongoDB database in use.
-        const dbName = response.connections[0].name;
-        console.log(`Connnected to Mongo database: ${dbName}`);
-    } catch (error) {
-        // Log connection failures while keeping the application process running so the error and available application logs can be inspected.
-        console.error("Error connecting to mongo: ", error);
-    }
+  // Log the name of the connected database.
+  const dbName = response.connection.name;
+
+  console.log(`Connected to MongoDB database: ${dbName}`);
 }
 
 module.exports = connectDB;

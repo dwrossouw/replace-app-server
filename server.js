@@ -10,18 +10,12 @@ try {
 const express = require("express");
 const app = express();
 
+// Import the database connection function.
+const connectDB = require("./db");
+
 // Apply shared CORS, logging, proxy, JSON, and form parsing configuration.
 const config = require("./config");
 config(app);
-
-// Import the database connection function and run it before each request.
-const connectDB = require("./db");
-app.use(async (req, res, next) => {
-  // connectDB reuses an existing Mongoose connection or attempts to open one.
-  await connectDB();
-  // Continue to the next middleware or route even after the connection attempt.
-  next();
-});
 
 // Simple health/test route used to confirm that the server is responding.
 app.get("/", (req, res, next)=>{
@@ -39,7 +33,21 @@ handleErrors(app);
 // Use the environment's port when provided, otherwise fall back to port 5005.
 const PORT = process.env.PORT || 5005;
 
-// Start the HTTP server and log the local development address when listening.
-app.listen(PORT, () => {
-  console.log(`Server listening. Local access on http://localhost:${PORT}`);
-});
+// Connect to MongoDB before starting the HTTP server.
+async function startServer() {
+  try {
+    await connectDB();
+
+    app.listen(PORT, () => {
+      console.log(
+        `Server listening. Local access on http://localhost:${PORT}`
+      );
+    });
+  } catch (error) {
+    console.error("Failed to start the server:", error.message);
+    process.exit(1);
+  }
+}
+
+// Initialize the server.
+startServer();
