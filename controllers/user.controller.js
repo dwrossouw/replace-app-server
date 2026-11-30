@@ -1,6 +1,8 @@
 const User = require("../models/User.model");
 const Listing = require("../models/Listing.model");
 const Claim = require("../models/Claim.model");
+const { getUserStats } = require("../utils/getUserStats.utils");
+const mongoose = require("mongoose");
 
 // PATCH Update location of user
 const updateLocation = async (req, res) => {
@@ -70,15 +72,68 @@ const getMyClaims = async (req, res) => {
   // Retrieve all claims made by the authenticated user
   const claims = await Claim.find({
     requester: userID,
-  })
-    .select("_id listing status confirmationDeadline createdAt updatedAt")
-    .populate(
+  }).select("_id listing status confirmationDeadline createdAt updatedAt").populate(
       "listing",
       "_id title imageUrl category quantity neighbourhood status requestsOpen requestDeadline collectionDeadline",
-    )
-    .sort({ createdAt: -1 });
+    ).sort({ createdAt: -1 });
 
   res.status(200).json(claims);
 };
 
-module.exports = { updateLocation, getMyListings, getMyClaims };
+// GET Personal profile of the authenticated user
+const getMyProfile = async (req, res) => {
+  res.set("Cache-Control", "no-store");
+
+  const userID = req.payload._id;
+
+  // Retrieve permitted personal information
+  const user = await User.findById(userID)
+    .select("_id fullName displayName email neighbourhood location createdAt")
+    .lean();
+
+  if (!user) {
+    res.status(401).json({ message: "User doesn't exist." });
+    return;
+  }
+
+  // Retrieve community contribution statistics
+  const stats = await getUserStats(userID);
+
+  // Return personal information and statistics
+  res.status(200).json({
+    ...user,
+    ...stats,
+  });
+};
+
+// GET Public profile of a community member
+const getPublicProfile = async (req, res) => {
+  const userID = req.params.id;
+
+  // Validate the requested user ID
+  if (!mongoose.isValidObjectId(userID)) {
+    res.status(400).json({ message: "Invalid user ID." });
+    return;
+  }
+
+  // Retrieve only permitted public information
+  const user = await User.findById(userID)
+    .select("_id displayName neighbourhood createdAt")
+    .lean();
+
+  if (!user) {
+    res.status(404).json({ message: "User not found." });
+    return;
+  }
+
+  // Retrieve community contribution statistics
+  const stats = await getUserStats(userID);
+
+  // Return public information and statistics
+  res.status(200).json({
+    ...user,
+    ...stats,
+  });
+};
+
+module.exports = { updateLocation, getMyListings, getMyClaims, getMyProfile, getPublicProfile };
