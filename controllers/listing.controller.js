@@ -296,16 +296,20 @@ const updateListing = async (req, res) => {
     listing: listingID,
   });
 
-  // Define editable fields based on claim history
-  const allowedFields = hasClaims
-    ? ["description"]
-    : [
+  if(hasClaims){
+    res.status(409).json({message: "This listing has received requests and can no longer be edited."})
+    return;
+  }
+
+  // Define permitted editable fields based on claim history
+  const allowedFields = [
         "title",
         "description",
         "category",
         "quantity",
         "neighbourhood",
         "collectionLocation",
+        "collectionInstructions",
         "requestDeadline",
         "collectionDeadline",
       ];
