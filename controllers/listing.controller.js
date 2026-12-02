@@ -1,3 +1,5 @@
+const HttpError = require("../utils/httpError.utils");
+const { runTransaction, respondToError } = require("../utils/transaction.utils");
 const Listing = require("../models/Listing.model");
 const User = require("../models/User.model");
 const Claim = require("../models/Claim.model");
@@ -229,29 +231,26 @@ const getListingDetails = async (req, res) => {
 };
 
 // PATCH Update listing information
-const updateListing = async (req, res) => {
+// Validate twice: before upload, then inside the transaction against current data.
+const prepareListingEdit = async (req, session = null) => {
   const userID = req.payload._id;
   const listingID = req.params.id;
 
   // Validate listing ID
   if (!mongoose.isValidObjectId(listingID)) {
-    res.status(400).json({ message: "Invalid listing ID." });
-    return;
+    throw new HttpError(400, "Invalid listing ID.");
   }
 
   // Retrieve listing, including the private image public ID
-  const listingDetails =
-    await Listing.findById(listingID).select("+imagePublicId");
+  let listingDetails = await Listing.findById(listingID).select("+imagePublicId").session(session ?? null);
 
   if (!listingDetails) {
-    res.status(404).json({ message: "Listing not found." });
-    return;
+    throw new HttpError(404, "Listing not found.");
   }
 
   // Verify ownership
   if (!listingDetails.giver.equals(userID)) {
-    res.status(403).json({ message: "Listing does not belong to user." });
-    return;
+    throw new HttpError(403, "Listing does not belong to user.");
   }
 
   // Verify listing status and recipient selection
@@ -260,10 +259,7 @@ const updateListing = async (req, res) => {
     listingDetails.selectedClaim !== null ||
     listingDetails.collectionDeadline <= new Date()
   ) {
-    res.status(409).json({
-      message: "This listing is no longer eligible for editing.",
-    });
-    return;
+    throw new HttpError(409, "This listing is no longer eligible for editing.");
   }
 
   // Support both multipart form-data and raw JSON
@@ -274,8 +270,7 @@ const updateListing = async (req, res) => {
       listingData =
         req.body.listing !== undefined ? JSON.parse(req.body.listing) : {};
     } catch (error) {
-      res.status(400).json({ message: "Invalid listing data." });
-      return;
+      throw new HttpError(400, "Invalid listing data.");
     }
   } else {
     listingData = req.body ?? {};
@@ -287,21 +282,20 @@ const updateListing = async (req, res) => {
     typeof listingData !== "object" ||
     Array.isArray(listingData)
   ) {
-    res.status(400).json({ message: "Invalid listing data." });
-    return;
+    throw new HttpError(400, "Invalid listing data.");
   }
 
   // Check whether anyone has ever requested this listing
-  const hasClaims = await Claim.exists({
-    listing: listingID,
-  });
-
-  if(hasClaims){
-    res.status(409).json({message: "This listing has received requests and can no longer be edited."})
-    return;
+  if (session) {
+    const lock = await Listing.updateOne({ _id: listingID, giver: userID, status: "available", selectedClaim: null, collectionDeadline: { $gt: new Date() } }, { $inc: { __v: 1 } }, { session });
+    if (!lock.matchedCount) throw new HttpError(409, "This listing is no longer eligible for editing.");
+    listingDetails = await Listing.findById(listingID).select("+imagePublicId").session(session);
   }
+  const hasClaims = await Claim.exists({ listing: listingID }).session(session ?? null);
 
-  // Define permitted editable fields based on claim history
+  if (hasClaims) throw new HttpError(409, "This listing has received requests and can no longer be edited.");
+
+  // Define editable fields based on claim history
   const allowedFields = [
         "title",
         "description",
@@ -321,11 +315,9 @@ const updateListing = async (req, res) => {
 
   // Reject attempts to modify restricted fields
   if (forbiddenFields.length > 0) {
-    res.status(400).json({
-      message: "One or more fields cannot be edited.",
-      forbiddenFields: forbiddenFields,
-    });
-    return;
+    const error = new HttpError(400, "One or more fields cannot be edited.");
+    error.forbiddenFields = forbiddenFields;
+    throw error;
   }
 
   // Construct the permitted updates
@@ -339,12 +331,8 @@ const updateListing = async (req, res) => {
 
   // Allow image-only updates
   if (Object.keys(updatedDetails).length === 0 && !req.file) {
-    res.status(400).json({ message: "No fields to update." });
-    return;
+    throw new HttpError(400, "No fields to update.");
   }
-
-  // Remember the original image public ID
-  const oldImagePublicId = listingDetails.imagePublicId;
 
   // Apply listing changes
   listingDetails.set(updatedDetails);
@@ -355,142 +343,104 @@ const updateListing = async (req, res) => {
     updatedDetails.collectionDeadline !== undefined
   ) {
     if (listingDetails.requestDeadline <= new Date()) {
-      res.status(400).json({
-        message: "Request deadline must be in the future.",
-      });
-      return;
+      throw new HttpError(400, "Request deadline must be in the future.");
     }
 
     if (listingDetails.collectionDeadline <= listingDetails.requestDeadline) {
-      res.status(400).json({
-        message: "Collection deadline must be after the request deadline.",
-      });
-      return;
+      throw new HttpError(400, "Collection deadline must be after the request deadline.");
     }
   }
 
   // Validate the document before uploading a new image
   await listingDetails.validate();
 
-  let newImagePublicId = null;
+  return listingDetails;
+};
 
+const updateListing = async (req, res) => {
+  let uploadResult;
+  let committed = false;
   try {
-    // Upload a new image only if one was provided
-    if (req.file) {
-      const uploadResult = await uploadImage(req.file.buffer);
-
-      newImagePublicId = uploadResult.public_id;
-
-      listingDetails.set({
-        imageUrl: uploadResult.secure_url,
-        imagePublicId: uploadResult.public_id,
-      });
+    await prepareListingEdit(req);
+    if (req.file) uploadResult = await uploadImage(req.file.buffer);
+    const oldImagePublicId = await runTransaction(async (session) => {
+      const listing = await prepareListingEdit(req, session);
+      const oldId = listing.imagePublicId;
+      if (uploadResult) listing.set({ imageUrl: uploadResult.secure_url, imagePublicId: uploadResult.public_id });
+      await listing.save({ session });
+      return oldId;
+    });
+    committed = true;
+    if (uploadResult && oldImagePublicId && oldImagePublicId !== uploadResult.public_id) {
+      try { await deleteImage(oldImagePublicId); } catch (error) { console.error("Old image cleanup failed:", error); }
     }
-
-    // Save the updated listing
-    await listingDetails.save();
+    res.status(200).json({ message: "Listing updated successfully." });
   } catch (error) {
-    // Remove the newly uploaded image if saving fails
-    if (newImagePublicId) {
-      try {
-        await deleteImage(newImagePublicId);
-      } catch (cleanupError) {
-        console.error("New image cleanup failed:", cleanupError);
-      }
+    // On ambiguous commit or connectivity errors, retain the upload for reconciliation.
+    if (uploadResult && !committed && (error instanceof HttpError || error.name === "ValidationError")) {
+      try { await deleteImage(uploadResult.public_id); } catch (cleanupError) { console.error("New image cleanup failed:", cleanupError); }
     }
-
-    throw error;
+    respondToError(res, error);
   }
-
-  // Delete the old image only after a successful database save
-  if (
-    newImagePublicId &&
-    oldImagePublicId &&
-    oldImagePublicId !== newImagePublicId
-  ) {
-    try {
-      await deleteImage(oldImagePublicId);
-    } catch (cleanupError) {
-      console.error("Old image cleanup failed:", cleanupError);
-    }
-  }
-
-  res.status(200).json({
-    message: "Listing updated successfully.",
-  });
 };
 
 // DELETE Cancel a listing
 const deleteListing = async (req, res) => {
-  const userID = req.payload._id;
-  const listingID = req.params.id;
+  try {
+    const result = await runTransaction(async (session) => {
+      const userID = req.payload._id;
+      const listingID = req.params.id;
 
-  if (!mongoose.isValidObjectId(listingID)) {
-    res.status(400).json({ message: "Invalid listing ID." });
-    return;
-  }
+      if (!mongoose.isValidObjectId(listingID)) {
+        throw new HttpError(400, "Invalid listing ID.");
+      }
 
-  const listingDetails = await Listing.findById(listingID);
+      const listingDetails = await Listing.findById(listingID).session(session);
 
-  if (!listingDetails) {
-    res.status(404).json({ message: "Listing not found." });
-    return;
-  }
+      if (!listingDetails) {
+        throw new HttpError(404, "Listing not found.");
+      }
 
-  if (!listingDetails.giver.equals(userID)) {
-    res.status(403).json({ message: "Listing does not belong to user." });
-    return;
-  }
+      if (!listingDetails.giver.equals(userID)) {
+        throw new HttpError(403, "Listing does not belong to user.");
+      }
 
-  // Prevent cancellation if a recipient has been selected
-  if (
-    listingDetails.status !== "available" ||
-    listingDetails.selectedClaim !== null
-  ) {
-    res.status(409).json({
-      message: "This listing is not eligible for cancellation.",
+      // Prevent cancellation if a recipient has been selected
+      if (
+        listingDetails.status !== "available" ||
+        listingDetails.selectedClaim !== null
+      ) {
+        throw new HttpError(409, "This listing is not eligible for cancellation.");
+      }
+
+      const updatedListing = await Listing.findOneAndUpdate(
+        { _id: listingID, giver: userID, status: "available", selectedClaim: null },
+        { $set: { status: "cancelled", requestsOpen: false } },
+        { session, runValidators: true, returnDocument: "after" },
+      );
+      if (!updatedListing) throw new HttpError(409, "This listing is not eligible for cancellation.");
+      const filter = { listing: listingID, status: "pending" };
+      const pendingClaims = await Claim.find(filter).select("requester").session(session);
+      await Claim.updateMany(filter, { $set: { status: "cancelled" } }, { session, runValidators: true });
+      return { listingDetails, pendingClaims };
     });
-    return;
-  }
-
-  // Retrieve affected pending claims
-  const pendingClaims = await Claim.find({
-    listing: listingID,
-    status: "pending",
-  }).select("requester");
-
-  // Cancel the listing
-  listingDetails.set({
-    status: "cancelled",
-    requestsOpen: false,
-  });
-
-  await listingDetails.save();
-
-  // Cancel associated pending claims
-  await Claim.updateMany(
-    {
-      listing: listingID,
-      status: "pending",
-    },
-    {
-      $set: { status: "cancelled" },
-    },
-  );
-
-  // Notify affected requesters
-  for (const claim of pendingClaims) {
+    const { listingDetails, pendingClaims } = result;
+    // Notify affected requesters
+    for (const claim of pendingClaims) {
     await createNotification(
       claim.requester,
       listingDetails._id,
       "listing_cancelled",
       `Unfortunately, the gift "${listingDetails.title}" is no longer available.`,
     );
-  }
+    }
 
-  res.status(200).json({
+    res.status(200).json({
     message: "Listing cancelled successfully.",
-  });
+    });
+  } catch (error) {
+    respondToError(res, error);
+  }
 };
 
 // PATCH Reopen a listing for new requests
@@ -654,201 +604,108 @@ const getCollectionDetails = async (req, res) => {
 
 // PATCH Mark a gift as successfully collected
 const completeListing = async (req, res) => {
-  const listingID = req.params.id;
-  const giverID = req.payload._id;
+  try {
+    const result = await runTransaction(async (session) => {
+      const listingID = req.params.id;
+      const giverID = req.payload._id;
 
-  // Validate the listing ID
-  if (!mongoose.isValidObjectId(listingID)) {
-    res.status(400).json({
-      message: "Invalid listing ID.",
-    });
-    return;
-  }
+      // Validate the listing ID
+      if (!mongoose.isValidObjectId(listingID)) {
+        throw new HttpError(400, "Invalid listing ID.");
+      }
 
-  // Retrieve the listing
-  const listing = await Listing.findById(listingID);
+      // Retrieve the listing
+      const listing = await Listing.findById(listingID).session(session);
 
-  if (!listing) {
-    res.status(404).json({
-      message: "Listing not found.",
-    });
-    return;
-  }
+      if (!listing) {
+        throw new HttpError(404, "Listing not found.");
+      }
 
-  // Verify listing ownership
-  if (!listing.giver.equals(giverID)) {
-    res.status(403).json({
-      message: "Only the listing owner can complete this gift.",
-    });
-    return;
-  }
+      // Verify listing ownership
+      if (!listing.giver.equals(giverID)) {
+        throw new HttpError(403, "Only the listing owner can complete this gift.");
+      }
 
-  // Validate listing state
-  if (
-    listing.status !== "reserved" ||
-    !listing.selectedClaim ||
-    listing.requestsOpen !== false
-  ) {
-    res.status(409).json({
-      message: "This listing is not eligible for completion.",
-    });
-    return;
-  }
+      // Validate listing state
+      if (
+        listing.status !== "reserved" ||
+        !listing.selectedClaim ||
+        listing.requestsOpen !== false
+      ) {
+        throw new HttpError(409, "This listing is not eligible for completion.");
+      }
 
-  // Retrieve and validate the confirmed claim
-  const selectedClaim = await Claim.findOne({
-    _id: listing.selectedClaim,
-    listing: listing._id,
-    status: "confirmed",
-  });
+      // Retrieve and validate the confirmed claim
+      const selectedClaim = await Claim.findOne({
+        _id: listing.selectedClaim,
+        listing: listing._id,
+        status: "confirmed",
+      }).session(session);
 
-  if (!selectedClaim) {
-    res.status(409).json({
-      message: "No confirmed claim was found for this listing.",
-    });
-    return;
-  }
+      if (!selectedClaim) {
+        throw new HttpError(409, "No confirmed claim was found for this listing.");
+      }
 
-  // Conditionally complete the listing
-  const updatedListing = await Listing.findOneAndUpdate(
-    {
-      _id: listing._id,
-      giver: giverID,
-      status: "reserved",
-      selectedClaim: selectedClaim._id,
-      requestsOpen: false,
-    },
-    {
-      $set: {
-        status: "completed",
-        requestsOpen: false,
-      },
-    },
-    {
-      returnDocument: "after",
-      runValidators: true,
-    },
-  );
-
-  if (!updatedListing) {
-    res.status(409).json({
-      message: "This listing could not be completed.",
-    });
-    return;
-  }
-
-  // Conditionally complete the recipient's claim
-  const updatedClaim = await Claim.findOneAndUpdate(
-    {
-      _id: selectedClaim._id,
-      listing: listing._id,
-      status: "confirmed",
-    },
-    {
-      $set: {
-        status: "completed",
-      },
-    },
-    {
-      returnDocument: "after",
-      runValidators: true,
-    },
-  );
-
-  // Attempt compensation if the claim update fails
-  if (!updatedClaim) {
-    const currentClaim = await Claim.findById(selectedClaim._id);
-
-    if (currentClaim && currentClaim.status === "confirmed") {
-      const rollback = await Listing.updateOne(
+      // Conditionally complete the listing
+      const updatedListing = await Listing.findOneAndUpdate(
         {
           _id: listing._id,
-          status: "completed",
+          giver: giverID,
+          status: "reserved",
           selectedClaim: selectedClaim._id,
           requestsOpen: false,
         },
         {
           $set: {
-            status: "reserved",
+            status: "completed",
+            requestsOpen: false,
           },
         },
-      );
-
-      if (rollback.matchedCount > 0) {
-        res.status(409).json({
-          message: "The recipient's claim could not be completed.",
-        });
-        return;
-      }
-    }
-
-    res.status(500).json({
-      message: "Gift completion requires reconciliation.",
-    });
-    return;
-  }
-
-  await createNotification(
-    selectedClaim.requester,
-    listing._id,
-    "gift_completed",
-    `Your collection of "${listing.title}" is complete. Thank you for being part of RePlace!`,
-  );
-
-  // Close all remaining pending claims
-  let closedClaims;
-
-  try {
-    const pendingClaims = await Claim.find({
-      listing: listing._id,
-      _id: { $ne: selectedClaim._id },
-      status: "pending",
-    }).select("requester");
-    closedClaims = await Claim.updateMany(
-      {
-        listing: listing._id,
-        _id: { $ne: selectedClaim._id },
-        status: "pending",
-      },
-      {
-        $set: {
-          status: "not_selected",
+        {
+          returnDocument: "after",
+          runValidators: true,
+          session,
         },
-      },
-      {
-        runValidators: true,
-      },
-    );
-    for (const claim of pendingClaims) {
-      await createNotification(
-        claim.requester,
-        listing._id,
-        "claim_not_selected",
-        `The gift "${listing.title}" has been collected by another community member. Thank you for your interest!`,
       );
-    }
-  } catch (error) {
-    console.error("Failed to close remaining claims:", error);
 
-    // The gift has already been completed.
-    // Do not reverse the successful collection.
-    res.status(200).json({
-      message: "Gift completed successfully.",
-      listingId: updatedListing._id,
-      claimId: updatedClaim._id,
-      pendingClaimsCleanupRequired: true,
+      if (!updatedListing) {
+        throw new HttpError(409, "This listing could not be completed.");
+      }
+
+      // Conditionally complete the recipient's claim
+      const updatedClaim = await Claim.findOneAndUpdate(
+        {
+          _id: selectedClaim._id,
+          listing: listing._id,
+          status: "confirmed",
+        },
+        {
+          $set: {
+            status: "completed",
+          },
+        },
+        {
+          returnDocument: "after",
+          runValidators: true,
+          session,
+        },
+      );
+
+      if (!updatedClaim) throw new HttpError(409, "The recipient's claim could not be completed.");
+      const filter = { listing: listing._id, _id: { $ne: selectedClaim._id }, status: "pending" };
+      const pendingClaims = await Claim.find(filter).select("requester").session(session);
+      const closedClaims = await Claim.updateMany(filter, { $set: { status: "not_selected" } }, { session, runValidators: true });
+      return { listing, selectedClaim, updatedListing, updatedClaim, pendingClaims, closedClaims };
     });
-    return;
+    const { listing, selectedClaim, updatedListing, updatedClaim, pendingClaims, closedClaims } = result;
+    await createNotification(selectedClaim.requester, listing._id, "gift_completed", `Your collection of "${listing.title}" is complete. Thank you for being part of RePlace!`);
+    for (const claim of pendingClaims) {
+      await createNotification(claim.requester, listing._id, "claim_not_selected", `The gift "${listing.title}" has been collected by another community member. Thank you for your interest!`);
+    }
+    res.status(200).json({ message: "Gift completed successfully.", listingId: updatedListing._id, claimId: updatedClaim._id, closedClaims: closedClaims.modifiedCount, pendingClaimsCleanupRequired: false });
+  } catch (error) {
+    respondToError(res, error);
   }
-
-  // Return successful response
-  res.status(200).json({
-    message: "Gift completed successfully.",
-    listingId: updatedListing._id,
-    claimId: updatedClaim._id,
-    closedClaims: closedClaims.modifiedCount,
-    pendingClaimsCleanupRequired: false,
-  });
 };
 
 module.exports = {
