@@ -3,6 +3,7 @@ const User = require("../models/User.model");
 const Listing = require("../models/Listing.model");
 const mongoose = require("mongoose");
 const { createNotification } = require("../utils/notification.utils");
+const HttpError = require("../utils/httpError.utils");
 
 //POST Create a new claim
 const createClaim = async (req, res) => {
@@ -278,148 +279,140 @@ const selectClaim = async (req, res) => {
     res.status(400).json({ message: "Invalid claim ID." });
     return;
   }
+  let session;
+  try {
+    session = await mongoose.startSession();
+    const transactionResult = await session.withTransaction(async () => {
+      const claim = await Claim.findById(claimID).session(session);
 
-  // Retrieve the claim
-  const claim = await Claim.findById(claimID);
+      if (!claim) {
+        throw new HttpError(404, "Claim not found.");
+      }
 
-  if (!claim) {
-    res.status(404).json({ message: "Claim not found." });
-    return;
-  }
+      const listing = await Listing.findById(claim.listing).session(session);
 
-  // Retrieve the associated listing
-  const listing = await Listing.findById(claim.listing);
+      if (!listing) {
+        throw new HttpError(404, "Listing not found.");
+      }
 
-  if (!listing) {
-    res.status(404).json({ message: "Listing not found." });
-    return;
-  }
+      if (!listing.giver.equals(giverID)) {
+        throw new HttpError(
+          403,
+          "Only the listing owner can select a recipient.",
+        );
+      }
+      const now = new Date();
 
-  // Verify listing ownership
-  if (!listing.giver.equals(giverID)) {
-    res.status(403).json({
-      message: "Only the listing owner can select a recipient.",
-    });
-    return;
-  }
+      // Validate eligibility for selection
+      if (
+        claim.status !== "pending" ||
+        listing.status !== "available" ||
+        listing.selectedClaim !== null ||
+        listing.collectionDeadline <= now
+      ) {
+        throw new HttpError(409, "This claim cannot be selected.");
+      }
 
-  const now = new Date();
+      // Calculate the confirmation deadline
+      const confirmationDeadline = new Date(
+        Math.min(
+          now.getTime() + 3 * 60 * 60 * 1000,
+          listing.collectionDeadline.getTime(),
+        ),
+      );
 
-  // Validate eligibility for selection
-  if (
-    claim.status !== "pending" ||
-    listing.status !== "available" ||
-    listing.selectedClaim !== null ||
-    listing.collectionDeadline <= now
-  ) {
-    res.status(409).json({
-      message: "This claim cannot be selected.",
-    });
-    return;
-  }
-
-  // Calculate the confirmation deadline
-  const confirmationDeadline = new Date(
-    Math.min(
-      now.getTime() + 3 * 60 * 60 * 1000,
-      listing.collectionDeadline.getTime(),
-    ),
-  );
-
-  // Conditionally update the listing
-  const updatedListing = await Listing.findOneAndUpdate(
-    {
-      _id: listing._id,
-      giver: giverID,
-      status: "available",
-      selectedClaim: null,
-      collectionDeadline: { $gt: new Date() },
-    },
-    {
-      $set: {
-        requestsOpen: false,
-        selectedClaim: claim._id,
-      },
-    },
-    {
-      returnDocument: "before",
-      runValidators: true,
-    },
-  );
-
-  // Check whether the listing update succeeded
-  if (!updatedListing) {
-    res.status(409).json({
-      message: "This listing is no longer eligible for selection.",
-    });
-    return;
-  }
-
-  // Conditionally update the claim
-  const updatedClaim = await Claim.findOneAndUpdate(
-    {
-      _id: claim._id,
-      listing: listing._id,
-      status: "pending",
-    },
-    {
-      $set: {
-        status: "selected",
-        confirmationDeadline: confirmationDeadline,
-      },
-    },
-    {
-      returnDocument: "after",
-      runValidators: true,
-    },
-  );
-
-  // Reverse the listing update if the claim no longer matches
-  if (!updatedClaim) {
-    const rollback = await Listing.updateOne(
-      {
-        _id: listing._id,
-        status: "available",
-        selectedClaim: claim._id,
-        requestsOpen: false,
-      },
-      {
-        $set: {
+      // Conditionally update the listing
+      const updatedListing = await Listing.findOneAndUpdate(
+        {
+          _id: listing._id,
+          giver: giverID,
+          status: "available",
           selectedClaim: null,
-          requestsOpen:
-            updatedListing.requestsOpen &&
-            updatedListing.requestDeadline > new Date() &&
-            updatedListing.collectionDeadline > new Date(),
+          collectionDeadline: { $gt: new Date() },
         },
-      },
+        {
+          $set: {
+            requestsOpen: false,
+            selectedClaim: claim._id,
+          },
+        },
+        {
+          returnDocument: "after",
+          runValidators: true,
+          session: session,
+        },
+      );
+
+      // Check whether the listing update succeeded
+      if (!updatedListing) {
+        throw new HttpError(
+          409,
+          "This listing is no longer eligible for selection.",
+        );
+      }
+
+      // Conditionally update the claim
+      const updatedClaim = await Claim.findOneAndUpdate(
+        {
+          _id: claim._id,
+          listing: listing._id,
+          status: "pending",
+        },
+        {
+          $set: {
+            status: "selected",
+            confirmationDeadline: confirmationDeadline,
+          },
+        },
+        {
+          returnDocument: "after",
+          runValidators: true,
+          session: session,
+        },
+      );
+
+      if (!updatedClaim) {
+        throw new HttpError(
+          409,
+          "This claim is no longer available for selection.",
+        );
+      }
+
+      return {
+        requesterId: claim.requester,
+        listingId: listing._id,
+        listingTitle: listing.title,
+        claimId: updatedClaim._id,
+        confirmationDeadline: updatedClaim.confirmationDeadline,
+      };
+    });
+    // Notify the selected recipient after the transaction commits
+    await createNotification(
+      transactionResult.requesterId,
+      transactionResult.listingId,
+      "claim_selected",
+      `You've been selected to receive "${transactionResult.listingTitle}"! Please confirm before your confirmation deadline.`,
     );
 
-    if (rollback.matchedCount === 0) {
-      res.status(500).json({
-        message: "Selection failed and requires reconciliation.",
-      });
-      return;
-    }
-
-    res.status(409).json({
-      message: "This claim is no longer available for selection.",
+    // Send a successful response
+    res.status(200).json({
+      message: "Recipient selected successfully.",
+      claimId: transactionResult.claimId,
+      confirmationDeadline: transactionResult.confirmationDeadline,
     });
-    return;
+  } catch (error) {
+    if (error instanceof HttpError) {
+      res.status(error.statusCode).json({ message: error.message });
+      return;
+    } else {
+      console.error(error);
+      res.status(500).json({ message: "Internal server error." });
+    }
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
   }
-
-  await createNotification(
-    claim.requester,
-    listing._id,
-    "claim_selected",
-    `You've been selected to receive "${listing.title}"! Please confirm before your confirmation deadline.`,
-  );
-
-  // Return successful response
-  res.status(200).json({
-    message: "Recipient selected successfully.",
-    claimId: updatedClaim._id,
-    confirmationDeadline: updatedClaim.confirmationDeadline,
-  });
 };
 
 // PATCH Confirm a selected claim
