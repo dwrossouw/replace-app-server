@@ -115,6 +115,11 @@ const listingSchema = new Schema(
 
 listingSchema.index({collectionLocation: "2dsphere"});
 
+listingSchema.index({requestsOpen: 1, requestDeadline: 1});
+
+listingSchema.index({status: 1, collectionDeadline: 1});
+
+
 const Listing = model("Listing", listingSchema);
 
 module.exports = Listing;

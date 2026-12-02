@@ -47,6 +47,8 @@ const claimSchema = new Schema(
 
 claimSchema.index({ listing: 1, requester: 1 }, { unique: true });
 
+claimSchema.index({status: 1, confirmationDeadline: 1});
+
 const Claim = model("Claim", claimSchema);
 
 module.exports = Claim;
