@@ -525,9 +525,8 @@ Potential future backend enhancements include:
 
 - [Frontend Repository](https://github.com/dwrossouw/replace-app-client)
 - [Backend Repository](https://github.com/dwrossouw/replace-app-server)
-- Live Application: To be added
-- Deployed API: To be added
-- Project Presentation: To be added
+- [Deployed Application](https://replace-phi.vercel.app/)
+- [Deployed Server](https://replace-app-server.vercel.app/)
 
 ## Author
 
