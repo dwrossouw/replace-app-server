@@ -1,5 +1,5 @@
 const multer = require("multer");
-
+const HttpError = require("../utils/httpError.utils");
 const storage = multer.memoryStorage();
 
 const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
@@ -14,7 +14,12 @@ const upload = multer({
     if (allowedTypes.includes(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error("Invalid file type."));
+      cb(
+        new HttpError(
+          415,
+          "Unsupported image format. Please upload a JPEG, PNG or WebP image.",
+        ),
+      );
     }
   },
 });
