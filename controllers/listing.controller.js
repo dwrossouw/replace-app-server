@@ -112,27 +112,47 @@ const createListing = async (req, res) => {
     return;
   }
 
-  const uploadResult = await uploadImage(req.file.buffer);
+  let uploadResult;
 
-  const newListing = await Listing.create({
-    giver: userID,
-    title: title,
-    description: description,
-    category: category,
-    quantity: quantity,
-    imageUrl: uploadResult.secure_url,
-    imagePublicId: uploadResult.public_id,
-    neighbourhood: neighbourhood,
-    collectionLocation: collectionLocation,
-    collectionInstructions: collectionInstructions,
-    requestDeadline: requestDate,
-    collectionDeadline: collectionDate,
-  });
+  try {
+    // Upload the image to Cloudinary.
+    uploadResult = await uploadImage(req.file.buffer);
 
-  res.status(201).json({
-    message: "Listing created successfully.",
-    listingId: newListing._id,
-  });
+    // Create the listing in MongoDB.
+    const newListing = await Listing.create({
+      giver: userID,
+      title: title,
+      description: description,
+      category: category,
+      quantity: quantity,
+      imageUrl: uploadResult.secure_url,
+      imagePublicId: uploadResult.public_id,
+      neighbourhood: neighbourhood,
+      collectionLocation: collectionLocation,
+      collectionInstructions: collectionInstructions,
+      requestDeadline: requestDate,
+      collectionDeadline: collectionDate,
+    });
+
+    res.status(201).json({
+      message: "Listing created successfully.",
+      listingId: newListing._id,
+    });
+  } catch (error) {
+    // Remove the uploaded image if listing creation definitively failed.
+    if (
+      uploadResult &&
+      (error.name === "ValidationError" || error.code === 11000)
+    ) {
+      try {
+        await deleteImage(uploadResult.public_id);
+      } catch (cleanupError) {
+        console.error("New image cleanup failed:", cleanupError);
+      }
+    }
+
+    respondToError(res, error);
+  }
 };
 
 // GET Retrieve and filter available listings
