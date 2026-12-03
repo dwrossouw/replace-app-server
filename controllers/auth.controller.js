@@ -90,23 +90,35 @@ const signup = async (req, res) => {
 
 // POST Authenticate an existing user and issue a one-day JSON Web Token.
 const login = async (req, res) => {
-  // Retrieve the credentials supplied by the client.
-  const { email, password } = req.body;
+  // Retrieve the credentials supplied by the client safely.
+  const { email, password } = req.body ?? {};
 
-  // Both credentials are required to attempt authentication.
-  if (!email || !password) {
-    res.status(400).json({ message: "Email and password are required." });
+  // Validate the credentials before performing database operations.
+  if (
+    typeof email !== "string" ||
+    !email.trim() ||
+    typeof password !== "string" ||
+    !password
+  ) {
+    res.status(400).json({
+      message: "A valid email and password are required.",
+    });
     return;
   }
 
+  // Normalise the email address for consistent account identification.
+  const normalizedEmail = email.trim().toLowerCase();
+
   // Find the account with this email. PasswordHash is normally excluded from model queries, so select it explicitly because login needs it for comparison.
   const foundUser = await User.findOne({
-    email: email,
+    email: normalizedEmail,
   }).select("+passwordHash");
 
-  // Do not reveal additional account details for an unknown email.
+  // Return a generic response to avoid revealing registered accounts.
   if (!foundUser) {
-    res.status(400).json({ message: "User not found with that email." });
+    res.status(401).json({
+      message: "Invalid email or password.",
+    });
     return;
   }
 
@@ -116,7 +128,9 @@ const login = async (req, res) => {
     foundUser.passwordHash,
   );
   if (!isPasswordCorrect) {
-    res.status(401).json({ message: "Password not correct" });
+    res.status(401).json({
+      message: "Invalid email or password.",
+    });
     return;
   }
 
