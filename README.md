@@ -1,4 +1,4 @@
-
+![logo](./docs/RePlace-logo.png)
 # RePlace – Backend
 
 ### We Have More When We Share.
@@ -281,6 +281,8 @@ distance queries.
 - A Claim belongs to one Listing and one requesting User.
 - A User can receive multiple Notifications.
 - Each Notification references a Listing.
+
+![logo](./docs/RePlace-database-schema.svg)
 
 ## API Endpoints
 
