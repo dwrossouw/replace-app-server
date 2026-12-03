@@ -4,19 +4,35 @@ const User = require("../models/User.model");
 
 // POST Register a new user after validating the submitted account details.
 const signup = async (req, res) => {
-  // Read the required signup values from the JSON request body.
-  const { fullName, displayName, email, password, neighbourhood } = req.body;
+  // Read the submitted signup values safely.
+  const { fullName, displayName, email, password, neighbourhood } =
+    req.body ?? {};
 
-  // Reject incomplete submissions before performing any database operations.
-  if (!fullName || !displayName || !email || !password) {
-    res.status(400).json({ message: "All fields are required." });
+  // Validate required fields and their data types.
+  if (
+    typeof fullName !== "string" ||
+    !fullName.trim() ||
+    typeof displayName !== "string" ||
+    !displayName.trim() ||
+    typeof email !== "string" ||
+    !email.trim() ||
+    typeof password !== "string" ||
+    !password ||
+    (neighbourhood !== undefined && typeof neighbourhood !== "string")
+  ) {
+    res.status(400).json({
+      message: "Invalid or missing signup information.",
+    });
     return;
   }
+
+  // Normalise the email address for consistent account identification.
+  const normalizedEmail = email.trim().toLowerCase();
 
   // Require an email containing a local part, @ symbol, and domain.
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-  if (emailRegex.test(email) === false) {
+  if (emailRegex.test(normalizedEmail) === false) {
     res
       .status(400)
       .json({ message: "Email address is not in the correct format." });
@@ -38,7 +54,7 @@ const signup = async (req, res) => {
 
   // Check for an existing account before creating another one with the same email.
   const foundUser = await User.findOne({
-    email: email,
+    email: normalizedEmail,
   });
   if (foundUser) {
     res.status(400).json({ message: "Email already in use." });
@@ -50,16 +66,26 @@ const signup = async (req, res) => {
 
   // Build the user document with the validated information and password hash.
   const newUser = {
-    fullName: fullName,
-    displayName: displayName,
-    email: email,
+    fullName: fullName.trim(),
+    displayName: displayName.trim(),
+    email: normalizedEmail,
     passwordHash: passwordHash,
-    neighbourhood: neighbourhood,
+    neighbourhood: neighbourhood?.trim(),
   };
 
   // Persist the new account and return a success response only after creation succeeds.
-  await User.create(newUser);
-  res.status(201).json({ message: "User created." });
+  try {
+    await User.create(newUser);
+
+    res.status(201).json({ message: "User created." });
+  } catch (error) {
+    if (error.code === 11000) {
+      res.status(400).json({ message: "Email already in use." });
+      return;
+    }
+
+    throw error;
+  }
 };
 
 // POST Authenticate an existing user and issue a one-day JSON Web Token.
