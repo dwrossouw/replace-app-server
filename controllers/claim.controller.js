@@ -1,10 +1,14 @@
 const HttpError = require("../utils/httpError.utils");
-const { runTransaction, respondToError } = require("../utils/transaction.utils");
+const {
+  runTransaction,
+  respondToError,
+} = require("../utils/transaction.utils");
 const Claim = require("../models/Claim.model");
 const User = require("../models/User.model");
 const Listing = require("../models/Listing.model");
 const mongoose = require("mongoose");
 const { createNotification } = require("../utils/notification.utils");
+const { calculateDistance } = require("../utils/distance.utils");
 
 //POST Create a new claim
 const createClaim = async (req, res) => {
@@ -19,7 +23,10 @@ const createClaim = async (req, res) => {
       }
 
       if (collectionAcknowledged !== true) {
-        throw new HttpError(400, "You must acknowledge the collection requirements.");
+        throw new HttpError(
+          400,
+          "You must acknowledge the collection requirements.",
+        );
       }
 
       if (
@@ -29,13 +36,17 @@ const createClaim = async (req, res) => {
         throw new HttpError(400, "Invalid claim message.");
       }
 
-      const requester = await User.findById(requesterID).session(session);
+      const requester = await User.findById(requesterID)
+        .select("+location")
+        .session(session);
 
       if (!requester) {
         throw new HttpError(401, "Requester no longer exists.");
       }
 
-      const listing = await Listing.findById(id).session(session);
+      const listing = await Listing.findById(id)
+        .select("+collectionLocation")
+        .session(session);
 
       if (!listing) {
         throw new HttpError(404, "Listing not found.");
@@ -43,6 +54,36 @@ const createClaim = async (req, res) => {
 
       if (requester._id.equals(listing.giver)) {
         throw new HttpError(403, "You cannot claim your own listing.");
+      }
+
+      // Ensure the requester has a saved geographical location.
+      if (!requester.location?.coordinates?.length) {
+        throw new HttpError(
+          400,
+          "Please set your location before requesting a treasure.",
+        );
+      }
+
+      // Ensure the listing has a valid collection location.
+      if (!listing.collectionLocation?.coordinates?.length) {
+        throw new HttpError(
+          400,
+          "This treasure does not have a valid collection location.",
+        );
+      }
+
+      // Calculate the distance between the requester and the collection location.
+      const distance = calculateDistance(
+        requester.location.coordinates,
+        listing.collectionLocation.coordinates,
+      );
+
+      // Enforce the maximum sharing radius of 5 km.
+      if (distance > 5) {
+        throw new HttpError(
+          403,
+          "This treasure is outside your 5 km sharing radius.",
+        );
       }
 
       const now = new Date();
@@ -54,7 +95,10 @@ const createClaim = async (req, res) => {
         listing.requestDeadline <= now ||
         listing.collectionDeadline <= now
       ) {
-        throw new HttpError(409, "This listing is no longer accepting requests.");
+        throw new HttpError(
+          409,
+          "This listing is no longer accepting requests.",
+        );
       }
 
       const existingClaim = await Claim.findOne({
@@ -67,18 +111,32 @@ const createClaim = async (req, res) => {
       }
 
       const lockedListing = await Listing.findOneAndUpdate(
-        { _id: listing._id, status: "available", requestsOpen: true,
-          selectedClaim: null, requestDeadline: { $gt: new Date() },
-          collectionDeadline: { $gt: new Date() } },
+        {
+          _id: listing._id,
+          status: "available",
+          requestsOpen: true,
+          selectedClaim: null,
+          requestDeadline: { $gt: new Date() },
+          collectionDeadline: { $gt: new Date() },
+        },
         { $inc: { __v: 1 } },
         { session, returnDocument: "after" },
       );
-      if (!lockedListing) throw new HttpError(409, "This listing is no longer accepting requests.");
-      const [newClaim] = await Claim.create([{
-        listing: id,
-        requester: requesterID,
-        message: message,
-      }], { session });
+      if (!lockedListing)
+        throw new HttpError(
+          409,
+          "This listing is no longer accepting requests.",
+        );
+      const [newClaim] = await Claim.create(
+        [
+          {
+            listing: id,
+            requester: requesterID,
+            message: message,
+          },
+        ],
+        { session },
+      );
 
       return { requester, listing, newClaim };
     });
@@ -217,13 +275,24 @@ const reactivateClaim = async (req, res) => {
         throw new HttpError(403, "You cannot reactivate another user's claim.");
       }
 
+      // Retrieve the requester and their private location.
+      const requester = await User.findById(requesterID)
+        .select("+location")
+        .session(session);
+
+      if (!requester) {
+        throw new HttpError(401, "Requester no longer exists.");
+      }
+
       // Only withdrawn claims can be reactivated
       if (claim.status !== "withdrawn") {
         throw new HttpError(409, "Only withdrawn claims can be reactivated.");
       }
 
       // Retrieve the associated listing
-      const listing = await Listing.findById(claim.listing).session(session);
+      const listing = await Listing.findById(claim.listing)
+        .select("+collectionLocation")
+        .session(session);
 
       if (!listing) {
         throw new HttpError(404, "Listing not found.");
@@ -239,29 +308,75 @@ const reactivateClaim = async (req, res) => {
         listing.requestDeadline <= now ||
         listing.collectionDeadline <= now
       ) {
-        throw new HttpError(409, "This listing is no longer accepting requests.");
+        throw new HttpError(
+          409,
+          "This listing is no longer accepting requests.",
+        );
       }
 
       // Validate collection acknowledgement
       if (collectionAcknowledged !== true) {
-        throw new HttpError(400, "You must acknowledge the collection requirements.");
+        throw new HttpError(
+          400,
+          "You must acknowledge the collection requirements.",
+        );
+      }
+
+      // Ensure the requester has a saved geographical location.
+      if (requester.location?.coordinates?.length !== 2) {
+        throw new HttpError(
+          400,
+          "Please set your location before requesting a treasure.",
+        );
+      }
+
+      // Ensure the listing has a valid collection location.
+      if (listing.collectionLocation?.coordinates?.length !== 2) {
+        throw new HttpError(
+          400,
+          "This treasure does not have a valid collection location.",
+        );
+      }
+
+      // Calculate the distance between the requester and the collection location.
+      const distance = calculateDistance(
+        requester.location.coordinates,
+        listing.collectionLocation.coordinates,
+      );
+
+      // Enforce the maximum sharing radius of 5 km.
+      if (!Number.isFinite(distance) || distance > 5) {
+        throw new HttpError(
+          403,
+          "This treasure is outside your 5 km sharing radius.",
+        );
       }
 
       // Reactivate the existing claim
       const lockedListing = await Listing.findOneAndUpdate(
-        { _id: listing._id, status: "available", requestsOpen: true,
-          selectedClaim: null, requestDeadline: { $gt: new Date() },
-          collectionDeadline: { $gt: new Date() } },
+        {
+          _id: listing._id,
+          status: "available",
+          requestsOpen: true,
+          selectedClaim: null,
+          requestDeadline: { $gt: new Date() },
+          collectionDeadline: { $gt: new Date() },
+        },
         { $inc: { __v: 1 } },
         { session, returnDocument: "after" },
       );
-      if (!lockedListing) throw new HttpError(409, "This listing is no longer accepting requests.");
+      if (!lockedListing)
+        throw new HttpError(
+          409,
+          "This listing is no longer accepting requests.",
+        );
       const updatedClaim = await Claim.findOneAndUpdate(
         { _id: claim._id, requester: requesterID, status: "withdrawn" },
         { $set: { status: "pending", confirmationDeadline: null } },
         { session, runValidators: true, returnDocument: "after" },
       );
-      if (!updatedClaim) throw new HttpError(409, "Only withdrawn claims can be reactivated.");
+      if (!updatedClaim)
+        throw new HttpError(409, "Only withdrawn claims can be reactivated.");
 
       return { listing };
     });
@@ -309,7 +424,10 @@ const selectClaim = async (req, res) => {
 
       // Verify listing ownership
       if (!listing.giver.equals(giverID)) {
-        throw new HttpError(403, "Only the listing owner can select a recipient.");
+        throw new HttpError(
+          403,
+          "Only the listing owner can select a recipient.",
+        );
       }
 
       const now = new Date();
@@ -356,7 +474,10 @@ const selectClaim = async (req, res) => {
 
       // Check whether the listing update succeeded
       if (!updatedListing) {
-        throw new HttpError(409, "This listing is no longer eligible for selection.");
+        throw new HttpError(
+          409,
+          "This listing is no longer eligible for selection.",
+        );
       }
 
       // Conditionally update the claim
@@ -379,7 +500,11 @@ const selectClaim = async (req, res) => {
         },
       );
 
-      if (!updatedClaim) throw new HttpError(409, "This claim is no longer available for selection.");
+      if (!updatedClaim)
+        throw new HttpError(
+          409,
+          "This claim is no longer available for selection.",
+        );
       return { claim, listing, updatedClaim, updatedListing };
     });
     const { claim, listing, updatedClaim, updatedListing } = result;
@@ -433,7 +558,10 @@ const confirmClaim = async (req, res) => {
         !claim.confirmationDeadline ||
         claim.confirmationDeadline <= now
       ) {
-        throw new HttpError(409, "This claim is no longer eligible for confirmation.");
+        throw new HttpError(
+          409,
+          "This claim is no longer eligible for confirmation.",
+        );
       }
 
       // Retrieve the associated listing
@@ -451,7 +579,10 @@ const confirmClaim = async (req, res) => {
         listing.requestsOpen !== false ||
         listing.collectionDeadline <= now
       ) {
-        throw new HttpError(409, "This listing is no longer eligible for confirmation.");
+        throw new HttpError(
+          409,
+          "This listing is no longer eligible for confirmation.",
+        );
       }
 
       // Conditionally reserve the listing
@@ -500,7 +631,8 @@ const confirmClaim = async (req, res) => {
         },
       );
 
-      if (!updatedClaim) throw new HttpError(409, "This claim could not be confirmed.");
+      if (!updatedClaim)
+        throw new HttpError(409, "This claim could not be confirmed.");
       return { claim, listing, updatedClaim, updatedListing };
     });
     const { claim, listing, updatedClaim, updatedListing } = result;
@@ -565,7 +697,10 @@ const declineClaim = async (req, res) => {
         !listing.selectedClaim.equals(claim._id) ||
         listing.requestsOpen !== false
       ) {
-        throw new HttpError(409, "This listing is no longer eligible for declining.");
+        throw new HttpError(
+          409,
+          "This listing is no longer eligible for declining.",
+        );
       }
 
       // Conditionally decline the claim
@@ -613,7 +748,8 @@ const declineClaim = async (req, res) => {
         },
       );
 
-      if (!updatedListing) throw new HttpError(409, "This listing could not be released.");
+      if (!updatedListing)
+        throw new HttpError(409, "This listing could not be released.");
       return { claim, listing, updatedClaim, updatedListing };
     });
     const { claim, listing, updatedClaim, updatedListing } = result;
@@ -678,7 +814,10 @@ const cancelClaim = async (req, res) => {
         !listing.selectedClaim.equals(claim._id) ||
         listing.requestsOpen !== false
       ) {
-        throw new HttpError(409, "This listing is no longer eligible for cancellation.");
+        throw new HttpError(
+          409,
+          "This listing is no longer eligible for cancellation.",
+        );
       }
 
       // Conditionally cancel the claim
@@ -727,7 +866,8 @@ const cancelClaim = async (req, res) => {
         },
       );
 
-      if (!updatedListing) throw new HttpError(409, "This listing could not be released.");
+      if (!updatedListing)
+        throw new HttpError(409, "This listing could not be released.");
       return { claim, listing, updatedClaim, updatedListing };
     });
     const { claim, listing, updatedClaim, updatedListing } = result;
