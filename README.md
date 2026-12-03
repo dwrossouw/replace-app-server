@@ -63,15 +63,25 @@ and MongoDB, which communicates with a separate React frontend.
 - Reopening eligible listings.
 - Completion of successful gifting activities.
 
+
 ### Geospatial Discovery
 
 - GeoJSON Point location storage.
 - MongoDB 2dsphere geospatial indexing.
-- Distance-based treasure discovery.
+- Authenticated location-based treasure discovery.
+- Discovery based on the authenticated user's saved location.
+- Server-side retrieval of user coordinates rather than accepting
+  arbitrary search coordinates from the client.
 - Default discovery radius of 2 km.
+- Supported discovery radii of 1, 2, 3 and 5 km.
 - Maximum discovery radius of 5 km.
 - Category-based filtering.
 - Separate user and treasure collection locations.
+- Server-side distance calculations using the Haversine formula.
+- Enforcement of the 5 km sharing radius during claim creation
+  and reactivation.
+- Protection of exact collection coordinates.
+
 
 ### Claim Management
 
@@ -321,13 +331,14 @@ All application API endpoints are prefixed with `/api`.
 | GET | `/api/users/me/claims` | Yes | Retrieve personal claims |
 | GET | `/api/users/:id` | No | Retrieve public user profile |
 
+
 ### Listings
 
 | Method | Endpoint | Authentication | Description |
 | --- | --- | --- | --- |
 | POST | `/api/listings` | Yes | Create a listing |
-| GET | `/api/listings` | No | Discover available listings |
-| GET | `/api/listings/:id` | No | Retrieve listing details |
+| GET | `/api/listings` | Yes | Discover available listings using the authenticated user's saved location |
+| GET | `/api/listings/:id` | Yes | Retrieve listing details |
 | PATCH | `/api/listings/:id` | Yes | Update a listing |
 | DELETE | `/api/listings/:id` | Yes | Cancel a listing |
 | POST | `/api/listings/:id/claims` | Yes | Submit a claim |
@@ -335,6 +346,7 @@ All application API endpoints are prefixed with `/api`.
 | PATCH | `/api/listings/:id/reopen` | Yes | Reopen a listing |
 | GET | `/api/listings/:id/collection` | Yes | Retrieve authorised collection details |
 | PATCH | `/api/listings/:id/complete` | Yes | Complete the gifting process |
+
 
 ### Claims
 
@@ -355,9 +367,10 @@ All application API endpoints are prefixed with `/api`.
 | PATCH | `/api/notifications/read-all` | Yes | Mark all notifications as read |
 | PATCH | `/api/notifications/:id/read` | Yes | Mark a notification as read |
 
-## Authentication
 
-Protected API endpoints require a valid JSON Web Token.
+## Authentication and Authorisation
+
+Protected API endpoints require a valid JSON Web Token (JWT).
 
 The token must be included in the HTTP request headers using
 the Bearer authentication scheme:
@@ -369,8 +382,31 @@ Authorization: Bearer <token>
 Authentication middleware verifies the token before allowing
 the request to proceed to the relevant controller.
 
+### Public Endpoints
+
+Only the following endpoints are accessible without authentication:
+
+- `GET /` – Server health check.
+- `POST /api/auth/signup` – User registration.
+- `POST /api/auth/login` – User authentication.
+- `GET /api/users/:id` – Public community member profile.
+
+All other endpoints require a valid authentication token.
+
+### Resource-Based Authorisation
+
+Authentication alone does not grant unrestricted access to resources.
+
 Controllers perform additional ownership, permission and
-business-rule checks where required.
+business-rule checks to ensure that users can only perform
+actions they are authorised to carry out.
+
+Exact collection coordinates and collection instructions are
+accessible only to the giver or the eligible confirmed recipient.
+
+Invalid or expired authentication tokens result in a
+401 Unauthorized response.
+
 
 ## Treasure-Sharing Workflow
 
@@ -387,6 +423,7 @@ business-rule checks where required.
 Additional workflows handle withdrawn requests, declined selections,
 expired deadlines, cancellations and reopened listings.
 
+
 ## Image Uploads
 
 Treasure images are submitted using multipart/form-data.
@@ -394,8 +431,22 @@ Treasure images are submitted using multipart/form-data.
 Multer handles incoming image uploads, while Cloudinary provides
 cloud-based image storage.
 
+Image uploads are subject to the following restrictions:
+
+- Maximum file size of 5 MB.
+- One image per listing upload.
+- Supported MIME types: JPEG, PNG and WebP.
+
 The Listing model stores the image URL and the corresponding
 Cloudinary public ID.
+
+When an image is replaced successfully, the previous image
+is removed from Cloudinary.
+
+Compensating cleanup operations are used to remove newly uploaded
+images when a database operation fails with a definitive error,
+reducing the risk of orphaned cloud resources.
+
 
 ## Installation and Local Development
 
@@ -505,6 +556,7 @@ Recommended testing scenarios include:
 The API uses centralised error-handling middleware and appropriate
 HTTP status codes to communicate request outcomes.
 
+
 | Status Code | Description |
 | --- | --- |
 | 200 | Successful request |
@@ -514,7 +566,10 @@ HTTP status codes to communicate request outcomes.
 | 403 | Access forbidden |
 | 404 | Resource or route not found |
 | 409 | Conflict with current resource state |
+| 413 | Uploaded image exceeds the permitted file size |
+| 415 | Unsupported image format |
 | 500 | Internal server error |
+
 
 ## Future Improvements
 
