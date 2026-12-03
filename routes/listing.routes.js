@@ -5,8 +5,8 @@ const upload = require("../middlewares/upload.middlewares");
 const { createClaim, getListingClaims} = require("../controllers/claim.controller");
 
 router.post("/", verifyToken, upload.single("image"), createListing);
-router.get("/", getListings);
-router.get("/:id", getListingDetails);
+router.get("/", verifyToken, getListings);
+router.get("/:id", verifyToken, getListingDetails);
 router.patch("/:id", verifyToken,upload.single("image"), updateListing);
 router.delete("/:id", verifyToken, deleteListing)
 router.post("/:id/claims", verifyToken, createClaim);
